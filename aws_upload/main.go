@@ -40,13 +40,13 @@ type UploadResult struct {
 
 // 默认配置
 var defaultConfig = Config{
-	Bucket:      "",                                                // 存储桶
-	Region:      "",                                                // 区域
-	S3Prefix:    "pro/props",                                       // S3 路径前缀
-	LocalDir:    "./uploads",                                       // 默认当前目录下的 uploads 文件夹
-	AllowedExt:  []string{".jpg", ".jpeg", ".png", ".gif", ".svg"}, // 默认图片后缀
-	OutputFile:  "upload_mapping.txt",                              // 输出映射文件
-	Concurrency: 5,                                                 // 同时上传 5 个文件
+	Bucket:      "",                                                                        // 存储桶
+	Region:      "",                                                                        // 区域
+	S3Prefix:    "pro/props",                                                               // S3 路径前缀
+	LocalDir:    "./uploads",                                                               // 默认当前目录下的 uploads 文件夹
+	AllowedExt:  []string{".jpg", ".jpeg", ".png", ".gif", ".svga"},                        // 默认图片后缀
+	OutputFile:  fmt.Sprintf("upload_mapping_%s.txt", time.Now().Format("20060102150405")), // 输出映射文件
+	Concurrency: 5,                                                                         // 同时上传 5 个文件
 }
 
 func main() {
