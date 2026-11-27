@@ -128,7 +128,7 @@ func walkDir(root string, allowedExts []string) ([]string, error) {
 func generateS3Key(originalFilename string, prefix string) string {
 	ext := filepath.Ext(originalFilename)
 	timeStr := time.Now().Format("20060102150405")
-	newFilename := fmt.Sprintf("aws_driver_%s_%s%s", timeStr, utils.RandAlphaNumber(12), ext)
+	newFilename := fmt.Sprintf("%s_%s%s", timeStr, utils.RandAlphaNumber(12), ext)
 	return path.Join(prefix, newFilename)
 }
 

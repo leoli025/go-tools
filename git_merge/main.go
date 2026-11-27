@@ -63,13 +63,31 @@ func main() {
 		os.Exit(1)
 	}
 
+	color.Yellow("⚠️ 检查当前分支是否已推送至远程")
+	hasUnPushed, err := git.HasUnPushedCommits(currentBranch)
+	if err != nil {
+		color.Red("❌ 检查远程推送状态失败:%v", err)
+		os.Exit(1)
+	}
+
+	if hasUnPushed {
+		color.Yellow("⚠️ 当前分支存在未推送的提交,先推送至远程...")
+		if err := git.PushBranch(currentBranch); err != nil {
+			color.Red("❌ 推送分支到远程失败:%v", err)
+			os.Exit(1)
+		}
+		color.Green("✅ 推送成功")
+	} else {
+		color.Green("✅ 当前分支已与远程同步")
+	}
+
 	color.Yellow("⚠️ 切换到目标分支")
 	if err := git.CheckoutBranch(targetBranch); err != nil {
 		color.Red("❌ 切换分支失败:%v", err)
 		os.Exit(1)
 	}
 
-	color.Yellow("⚠️ 检查是否有更新")
+	color.Yellow("⚠️ 检查远程是否有更新")
 	hasRemoteChanges, err := git.HasRemoteChanges(targetBranch)
 	if err != nil {
 		color.Red("❌ 检查远程更新失败:%v", err)
@@ -83,9 +101,10 @@ func main() {
 			color.Red("❌ 拉取代码失败:%v", err)
 			_ = git.CheckoutBranch(currentBranch)
 			os.Exit(1)
-		} else {
-			color.Green("✅ 拉取成功")
 		}
+		color.Green("✅ 拉取成功")
+	} else {
+		color.Green("✅ 目标分支已与远程同步")
 	}
 
 	color.Yellow("⚠️ 合并分支:%s=>%s", currentBranch, targetBranch)

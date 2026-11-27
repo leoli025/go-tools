@@ -3,6 +3,7 @@ package git
 import (
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 )
 
@@ -56,19 +57,58 @@ func MergeBranch(branch string) (bool, error) {
 }
 
 func HasRemoteChanges(branch string) (bool, error) {
+	_, behind, err := GetAheadBehind(branch)
+	if err != nil {
+		return false, err
+	}
+
+	return behind > 0, nil
+}
+
+// HasUnPushedCommits 判断本地分支是否存在尚未推送至远程的提交（远程不存在该分支时，视为存在未推送提交）
+func HasUnPushedCommits(branch string) (bool, error) {
+	ahead, _, err := GetAheadBehind(branch)
+	if err != nil {
+		// 远程无该分支（首次推送）或 fetch 失败时，依据远程分支是否存在来判断
+		if !hasRemoteBranch(branch) {
+			return true, nil
+		}
+		return false, err
+	}
+
+	return ahead > 0, nil
+}
+
+// GetAheadBehind 返回本地分支相对远程同名分支的领先/落后提交数
+func GetAheadBehind(branch string) (ahead, behind int, err error) {
 	if err := FetchBranch(branch); err != nil {
-		return false, err
+		return 0, 0, fmt.Errorf("拉取远程分支失败:%w", err)
 	}
 
-	localHash, err := runGitCmd("rev-parse", branch)
+	output, err := runGitCmd("rev-list", "--left-right", "--count", branch+"...origin/"+branch)
 	if err != nil {
-		return false, err
+		return 0, 0, err
 	}
 
-	remoteHash, err := runGitCmd("rev-parse", "origin/"+branch)
+	fields := strings.Fields(output)
+	if len(fields) != 2 {
+		return 0, 0, fmt.Errorf("解析领先/落后提交数量失败:%s", output)
+	}
+
+	ahead, err = strconv.Atoi(fields[0])
 	if err != nil {
-		return false, err
+		return 0, 0, fmt.Errorf("解析领先提交数量失败:%w", err)
 	}
 
-	return localHash != remoteHash, nil
+	behind, err = strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("解析落后提交数量失败:%w", err)
+	}
+
+	return ahead, behind, nil
+}
+
+func hasRemoteBranch(branch string) bool {
+	_, err := runGitCmd("rev-parse", "--verify", "origin/"+branch)
+	return err == nil
 }
