@@ -63,7 +63,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	color.Yellow("⚠️ 检查当前分支是否已推送至远程")
+	color.Yellow("⚠️ 检查当前分支是否已推送")
 	hasUnPushed, err := git.HasUnPushedCommits(currentBranch)
 	if err != nil {
 		color.Red("❌ 检查远程推送状态失败:%v", err)
@@ -87,16 +87,16 @@ func main() {
 		os.Exit(1)
 	}
 
-	color.Yellow("⚠️ 检查远程是否有更新")
+	color.Yellow("⚠️ 检查目标分支是否有更新")
 	hasRemoteChanges, err := git.HasRemoteChanges(targetBranch)
 	if err != nil {
-		color.Red("❌ 检查远程更新失败:%v", err)
+		color.Red("❌ 检查目标分支更新失败:%v", err)
 		_ = git.CheckoutBranch(currentBranch)
 		os.Exit(1)
 	}
 
 	if hasRemoteChanges {
-		color.Yellow("⚠️ 远程分支有更新,拉取最新代码...")
+		color.Yellow("⚠️ 远程目标分支有更新,拉取最新代码...")
 		if err := git.PullBranch(targetBranch); err != nil {
 			color.Red("❌ 拉取代码失败:%v", err)
 			_ = git.CheckoutBranch(currentBranch)
