@@ -41,14 +41,14 @@ type UploadResult struct {
 
 // 默认配置
 var defaultConfig = Config{
-	Bucket:      "",                                                                        // 存储桶
-	Region:      "",                                                                        // 区域
-	S3Prefix:    "pro/props",                                                               // S3 路径前缀
-	AllowedExt:  []string{".jpg", ".jpeg", ".png", ".gif", ".svga"},                        // 默认图片后缀
-	OutputFile:  fmt.Sprintf("upload_mapping_%s.txt", time.Now().Format("20060102150405")), // 输出映射文件
-	Concurrency: 5,                                                                         // 同时上传 5 个文件
-	MaxDepth:    3,                                                                         // 最多扫描 3 级子目录
-	MaxFiles:    100,                                                                       // 最多扫描 100 个文件，防止误扫整个磁盘
+	Bucket:      "",                                                 // 存储桶
+	Region:      "",                                                 // 区域
+	S3Prefix:    "pro/props",                                        // S3 路径前缀
+	AllowedExt:  []string{".jpg", ".jpeg", ".png", ".gif", ".svga"}, // 默认图片后缀
+	OutputFile:  "upload_mapping.txt",                               // 输出映射文件（已存在时追加写入）
+	Concurrency: 5,                                                  // 同时上传 5 个文件
+	MaxDepth:    3,                                                  // 最多扫描 3 级子目录
+	MaxFiles:    100,                                                // 最多扫描 100 个文件，防止误扫整个磁盘
 }
 
 func main() {
@@ -64,20 +64,32 @@ func main() {
 		log.Fatalf("获取当前执行目录失败: %v", err)
 	}
 
+	// 2. 读取已存在的映射文件，已上传成功的文件不再重复上传（失败记录仍会重试）
+	uploaded, err := loadUploadedPaths(cfg.OutputFile)
+	if err != nil {
+		log.Fatalf("读取映射文件失败: %v", err)
+	}
+	if len(uploaded) > 0 {
+		log.Printf("映射文件 %s 中已有 %d 条上传成功记录。", cfg.OutputFile, len(uploaded))
+	}
+
 	log.Printf("开始扫描目录: %s（最大子目录层级: %d，最大文件数: %d）", workDir, cfg.MaxDepth, cfg.MaxFiles)
 
-	// 2. 遍历目录，获取所有符合条件的文件
-	files, err := walkDir(workDir, cfg.AllowedExt, cfg.MaxDepth, cfg.MaxFiles)
+	// 3. 遍历目录，获取所有符合条件且未上传过的文件
+	files, skipped, err := walkDir(workDir, cfg.AllowedExt, cfg.MaxDepth, cfg.MaxFiles, uploaded)
 	if err != nil {
 		log.Fatalf("扫描目录失败: %v", err)
+	}
+	if skipped > 0 {
+		log.Printf("已跳过 %d 个上传成功的文件。", skipped)
 	}
 	if len(files) == 0 {
 		log.Println("未找到任何需要上传的文件，程序退出。")
 		return
 	}
-	log.Printf("共找到 %d 个符合条件的文件。", len(files))
+	log.Printf("共找到 %d 个待上传文件。", len(files))
 
-	// 3. 初始化 AWS Session
+	// 4. 初始化 AWS Session
 	sess, err := session.NewSession(&aws.Config{
 		Region:      aws.String(cfg.Region),
 		Credentials: credentials.NewStaticCredentials(awsConf.AccessId, awsConf.AccessSecret, ""),
@@ -87,23 +99,71 @@ func main() {
 	}
 	s3Client := s3.New(sess)
 
-	// 4. 并发上传所有文件
+	// 5. 并发上传所有文件
 	results := uploadFilesConcurrently(s3Client, files, cfg)
 
-	// 5. 将结果写入文档
-	err = writeResultsToFile(results, cfg.OutputFile)
+	// 6. 将本次结果追加写入映射文件
+	err = appendResultsToFile(results, cfg.OutputFile)
 	if err != nil {
 		log.Fatalf("写入结果文件失败: %v", err)
 	}
 
-	log.Printf("处理完成！共处理 %d 个文件，成功 %d 个，失败 %d 个。映射关系已保存至: %s",
-		len(results), countSuccess(results), countFailure(results), cfg.OutputFile)
+	log.Printf("处理完成！本次处理 %d 个文件，成功 %d 个，失败 %d 个，跳过已上传 %d 个。映射关系已追加至: %s",
+		len(results), countSuccess(results), countFailure(results), skipped, cfg.OutputFile)
 }
 
-// walkDir 遍历目录，返回所有符合后缀过滤条件的文件绝对路径列表
+// loadUploadedPaths 读取已存在的映射文件，返回其中上传成功的本地文件路径集合
+// 失败记录不加入集合，以便下次执行时重试
+func loadUploadedPaths(outputFile string) (map[string]bool, error) {
+	uploaded := make(map[string]bool)
+
+	file, err := os.Open(outputFile)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return uploaded, nil // 首次执行，没有历史映射文件
+		}
+		return uploaded, err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+
+		// 映射文件格式: 本地路径\t\t云端URL 或 [上传失败] 错误信息
+		parts := strings.SplitN(line, "\t\t", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		localPath := strings.TrimSpace(parts[0])
+		result := strings.TrimSpace(parts[1])
+		if localPath == "" || result == "" || strings.HasPrefix(result, "[上传失败]") {
+			continue
+		}
+		uploaded[normalizePath(localPath)] = true
+	}
+	if err := scanner.Err(); err != nil {
+		return uploaded, err
+	}
+	return uploaded, nil
+}
+
+// normalizePath 归一化本地路径，用于匹配历史映射记录（Windows 路径大小写不敏感）
+func normalizePath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.TrimPrefix(p, `\\?\`)
+	return strings.ToLower(filepath.Clean(p))
+}
+
+// walkDir 遍历目录，返回未上传过且符合后缀过滤条件的文件绝对路径列表，以及因此跳过的文件数
 // maxDepth 限制子目录层级（0 表示只扫描 root 本身）；maxFiles 限制收集的文件总数
-func walkDir(root string, allowedExts []string, maxDepth int, maxFiles int) ([]string, error) {
+func walkDir(root string, allowedExts []string, maxDepth int, maxFiles int, uploaded map[string]bool) ([]string, int, error) {
 	var files []string
+	skipped := 0
 	extMap := make(map[string]bool)
 	for _, ext := range allowedExts {
 		extMap[strings.ToLower(ext)] = true
@@ -145,6 +205,13 @@ func walkDir(root string, allowedExts []string, maxDepth int, maxFiles int) ([]s
 			log.Printf("警告: 获取文件 %s 绝对路径失败: %v", path, err)
 			return nil
 		}
+
+		// 已上传成功过的文件不再重复上传
+		if uploaded[normalizePath(absPath)] {
+			skipped++
+			return nil
+		}
+
 		files = append(files, absPath)
 
 		if maxFiles > 0 && len(files) >= maxFiles {
@@ -154,7 +221,7 @@ func walkDir(root string, allowedExts []string, maxDepth int, maxFiles int) ([]s
 		return nil
 	})
 
-	return files, err
+	return files, skipped, err
 }
 
 // generateS3Key 生成带时间戳和随机字符串的 S3 对象键
@@ -235,18 +302,26 @@ func uploadFilesConcurrently(client *s3.S3, files []string, cfg Config) []Upload
 	return results
 }
 
-// writeResultsToFile 将上传结果写入文档，格式: 本地路径\t云端URL (失败则记录错误)
-func writeResultsToFile(results []UploadResult, outputFile string) error {
-	file, err := os.Create(outputFile)
+// appendResultsToFile 将上传结果追加到映射文件，格式: 本地路径\t\t云端URL (失败则记录错误)
+func appendResultsToFile(results []UploadResult, outputFile string) error {
+	file, err := os.OpenFile(outputFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
 
-	writer := bufio.NewWriter(file)
-	_, err = writer.WriteString("# 本地文件路径\t\t云端URL / 错误信息\n")
+	info, err := file.Stat()
 	if err != nil {
 		return err
+	}
+
+	writer := bufio.NewWriter(file)
+	// 仅在文件为空（首次执行）时写入表头，避免重复追加
+	if info.Size() == 0 {
+		_, err = writer.WriteString("# 本地文件路径\t\t云端URL / 错误信息\n")
+		if err != nil {
+			return err
+		}
 	}
 
 	for _, res := range results {
