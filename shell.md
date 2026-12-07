@@ -2,6 +2,11 @@
 
 ---
 
+### 编译 aws_upload
+```bash
+go build -ldflags="-s -w" -o ./bin/aws_upload.exe ./aws_upload/main.go
+```
+
 ### 编译 git_merge
 ```bash
 go build -ldflags="-s -w" -o ./bin/git_merge.exe ./git_merge/main.go

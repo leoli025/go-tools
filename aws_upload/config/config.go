@@ -13,7 +13,6 @@ type Config struct {
 	Bucket       string `yaml:"Bucket"`       // 存储桶
 	Region       string `yaml:"Region"`       // 区域
 	S3Prefix     string `yaml:"S3Prefix"`     // S3 路径前缀
-	LocalDir     string `yaml:"LocalDir"`     // 本地文件夹路径
 }
 
 //go:embed dev.yaml

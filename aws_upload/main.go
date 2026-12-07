@@ -22,13 +22,14 @@ import (
 
 // Config 保存程序的所有配置
 type Config struct {
-	LocalDir    string   // 要遍历的本地目录
 	Bucket      string   // S3 存储桶名称
 	Region      string   // AWS 区域
 	S3Prefix    string   // S3 上的路径前缀（如 "pro/props"）
 	AllowedExt  []string // 允许上传的文件后缀（如 []string{".jpg", ".png"}）
 	OutputFile  string   // 输出映射关系的文件路径
 	Concurrency int      // 并发上传数
+	MaxDepth    int      // 扫描的最大子目录层级（不含当前目录本身）
+	MaxFiles    int      // 扫描的最大文件总数，达到上限后停止扫描
 }
 
 // UploadResult 保存单个文件的上传结果
@@ -43,10 +44,11 @@ var defaultConfig = Config{
 	Bucket:      "",                                                                        // 存储桶
 	Region:      "",                                                                        // 区域
 	S3Prefix:    "pro/props",                                                               // S3 路径前缀
-	LocalDir:    "./uploads",                                                               // 默认当前目录下的 uploads 文件夹
 	AllowedExt:  []string{".jpg", ".jpeg", ".png", ".gif", ".svga"},                        // 默认图片后缀
 	OutputFile:  fmt.Sprintf("upload_mapping_%s.txt", time.Now().Format("20060102150405")), // 输出映射文件
 	Concurrency: 5,                                                                         // 同时上传 5 个文件
+	MaxDepth:    3,                                                                         // 最多扫描 3 级子目录
+	MaxFiles:    100,                                                                       // 最多扫描 100 个文件，防止误扫整个磁盘
 }
 
 func main() {
@@ -55,12 +57,17 @@ func main() {
 	cfg.Bucket = awsConf.Bucket
 	cfg.Region = awsConf.Region
 	cfg.S3Prefix = awsConf.S3Prefix
-	cfg.LocalDir = awsConf.LocalDir
 
-	log.Printf("开始扫描目录: %s", cfg.LocalDir)
+	// 1. 以程序执行时所在目录作为扫描根目录，输出文件也保存在该目录
+	workDir, err := os.Getwd()
+	if err != nil {
+		log.Fatalf("获取当前执行目录失败: %v", err)
+	}
+
+	log.Printf("开始扫描目录: %s（最大子目录层级: %d，最大文件数: %d）", workDir, cfg.MaxDepth, cfg.MaxFiles)
 
 	// 2. 遍历目录，获取所有符合条件的文件
-	files, err := walkDir(cfg.LocalDir, cfg.AllowedExt)
+	files, err := walkDir(workDir, cfg.AllowedExt, cfg.MaxDepth, cfg.MaxFiles)
 	if err != nil {
 		log.Fatalf("扫描目录失败: %v", err)
 	}
@@ -94,7 +101,8 @@ func main() {
 }
 
 // walkDir 遍历目录，返回所有符合后缀过滤条件的文件绝对路径列表
-func walkDir(root string, allowedExts []string) ([]string, error) {
+// maxDepth 限制子目录层级（0 表示只扫描 root 本身）；maxFiles 限制收集的文件总数
+func walkDir(root string, allowedExts []string, maxDepth int, maxFiles int) ([]string, error) {
 	var files []string
 	extMap := make(map[string]bool)
 	for _, ext := range allowedExts {
@@ -106,17 +114,42 @@ func walkDir(root string, allowedExts []string) ([]string, error) {
 			log.Printf("警告: 访问路径 %s 出错: %v", path, err)
 			return nil // 跳过有问题的文件/目录
 		}
-		if info.IsDir() {
-			return nil // 跳过目录
+
+		// 计算相对 root 的层级数，root 自身为 0
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			log.Printf("警告: 获取路径 %s 相对路径失败: %v", path, relErr)
+			return nil
 		}
-		ext := strings.ToLower(filepath.Ext(path))
-		if extMap[ext] {
-			absPath, err := filepath.Abs(path)
-			if err != nil {
-				log.Printf("警告: 获取文件 %s 绝对路径失败: %v", path, err)
-				return nil
+		depth := 0
+		if rel != "." {
+			depth = len(strings.Split(filepath.ToSlash(rel), "/"))
+		}
+
+		if info.IsDir() {
+			if depth > maxDepth {
+				return filepath.SkipDir // 超出最大子目录层级，不再深入
 			}
-			files = append(files, absPath)
+			return nil // 跳过目录本身
+		}
+		if depth-1 > maxDepth {
+			return nil // 文件所在子目录层级超限
+		}
+
+		ext := strings.ToLower(filepath.Ext(path))
+		if !extMap[ext] {
+			return nil
+		}
+		absPath, err := filepath.Abs(path)
+		if err != nil {
+			log.Printf("警告: 获取文件 %s 绝对路径失败: %v", path, err)
+			return nil
+		}
+		files = append(files, absPath)
+
+		if maxFiles > 0 && len(files) >= maxFiles {
+			log.Printf("警告: 已达到最大文件数限制 %d，停止扫描。", maxFiles)
+			return filepath.SkipAll
 		}
 		return nil
 	})
