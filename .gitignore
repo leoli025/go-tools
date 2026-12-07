@@ -38,3 +38,5 @@ bin
 **/config/dev.yaml
 **/config/pro.yaml
 **/scripts
+
+nomad
