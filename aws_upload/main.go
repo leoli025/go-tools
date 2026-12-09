@@ -41,14 +41,14 @@ type UploadResult struct {
 
 // 默认配置
 var defaultConfig = Config{
-	Bucket:      "",                                                 // 存储桶
-	Region:      "",                                                 // 区域
-	S3Prefix:    "pro/props",                                        // S3 路径前缀
-	AllowedExt:  []string{".jpg", ".jpeg", ".png", ".gif", ".svga"}, // 默认图片后缀
-	OutputFile:  "upload_mapping.txt",                               // 输出映射文件（已存在时追加写入）
-	Concurrency: 5,                                                  // 同时上传 5 个文件
-	MaxDepth:    3,                                                  // 最多扫描 3 级子目录
-	MaxFiles:    100,                                                // 最多扫描 100 个文件，防止误扫整个磁盘
+	Bucket:      "",                                                         // 存储桶
+	Region:      "",                                                         // 区域
+	S3Prefix:    "pro/props",                                                // S3 路径前缀
+	AllowedExt:  []string{".jpg", ".jpeg", ".png", ".gif", ".svga", ".mp4"}, // 默认图片后缀
+	OutputFile:  "upload_mapping.txt",                                       // 输出映射文件（已存在时追加写入）
+	Concurrency: 5,                                                          // 同时上传 5 个文件
+	MaxDepth:    3,                                                          // 最多扫描 3 级子目录
+	MaxFiles:    100,                                                        // 最多扫描 100 个文件，防止误扫整个磁盘
 }
 
 func main() {
