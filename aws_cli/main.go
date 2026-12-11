@@ -23,6 +23,13 @@ package main
 //	  源桶固定取 dev.yaml 的 OldBucket；换桶时改配置分次执行即可。
 //	  用法：go run ./aws_cli -urls-file urls.txt      （-urls-file - 表示从标准输入读取）
 //
+//	模式三（新桶内重命名）：清单里是新桶对象的链接（例如云加速域名），逐个把对象改名为
+//	  utils.GenerateBaseName() 生成的名字，目录和扩展名保持不变。S3 没有 rename，实际是
+//	  CopyObject 到新 key -> 校验大小 -> DeleteObject 旧 key。
+//	  输出文件与 urls.txt 行序、行数一一对应：成功行写新链接，失败/未执行行保留原链接，
+//	  可直接整列拷贝进数据表替换。默认输出到 rename_mapping.txt。
+//	  用法：go run ./aws_cli -rename -urls-file urls.txt -dry-run
+//
 // 注意：CopyObject 单次最大 5GB，超过需要分片复制（大写 5GB 时本程序会直接报错跳过）；
 // 跨账号复制如果需要新桶所有者拥有对象，可额外设置 ACL: bucket-owner-full-control。
 
@@ -38,6 +45,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"go-tools/utils"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/awserr"
@@ -74,6 +83,10 @@ var (
 	// 模式二（链接清单）参数
 	urlsFile = flag.String("urls-file", "", "链接模式：旧桶链接清单文件（每行一个链接，\"-\" 表示标准输入）；设置后走链接复制模式")
 	dstDir   = flag.String("dst-dir", "gift/", "链接模式：新桶中的固定目录（目标 key = 该目录 + 原文件名）")
+
+	// 模式三（新桶内重命名）参数
+	renameMode = flag.Bool("rename", false, "重命名模式：把 -urls-file 中的新桶对象改名为 utils.GenerateBaseName() 生成的新名字（先复制再删除旧对象）")
+	renameOut  = flag.String("rename-out", "rename_mapping.txt", "重命名模式：输出文件（每行一个新链接，行序与清单一致，失败行保留原链接）")
 )
 
 // object 旧桶中的一个对象
@@ -95,7 +108,7 @@ func main() {
 	flag.Parse()
 
 	cfg := loadConfig()
-	if cfg.OldBucket == cfg.NewBucket {
+	if cfg.OldBucket == cfg.NewBucket && !*renameMode {
 		log.Fatalf("旧桶和新桶相同（%s），无需复制", cfg.OldBucket)
 	}
 
@@ -110,6 +123,10 @@ func main() {
 	client := s3.New(sess)
 
 	// 指定 -urls-file 走「链接清单」模式，否则走「前缀迁移」模式
+	if *renameMode {
+		runRename(client, cfg)
+		return
+	}
 	if *urlsFile != "" {
 		runURLCopy(client, cfg)
 		return
@@ -460,4 +477,237 @@ func readLines(file string) ([]string, error) {
 		lines = append(lines, scanner.Text())
 	}
 	return lines, scanner.Err()
+}
+
+// renameResult 单个重命名结果，与清单中的每一行一一对应
+type renameResult struct {
+	Raw    string // 清单原始行，未改名时原样输出
+	OldURL string // 改名前的完整链接
+	NewURL string // 改名后的完整链接
+	Done   bool   // 是否真正改名成功
+	Err    error
+}
+
+// runRename 模式三：把清单里的新桶对象改名为 utils.GenerateBaseName() 生成的名字。
+// 目录和扩展名保持不变；先复制、校验，再删除旧对象。
+// 输出文件与 urls.txt 的行序、行数完全一致：成功的行写新链接，失败/未执行的行保留原链接，
+// 可以直接整列拷贝进数据表替换。
+func runRename(client *s3.S3, cfg *Config) {
+	if *urlsFile == "" {
+		log.Fatalf("重命名模式需要用 -urls-file 指定新桶链接清单")
+	}
+
+	lines, err := readLines(*urlsFile)
+	if err != nil {
+		log.Fatalf("读取链接清单 %s 失败: %v", *urlsFile, err)
+	}
+
+	type task struct {
+		raw        string
+		linkPrefix string // 链接前缀（scheme://host），裸 key 时为空
+		oldKey     string // 新桶中现有的 key
+		newKey     string // 重命名后的 key
+		parseErr   error
+	}
+	var tasks []task
+	seen := make(map[string]bool) // 生成的新 key 去重
+
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue // 空行和注释行不参与，也不写入输出
+		}
+
+		t := task{raw: line}
+		oldKey, linkPrefix, err := parseLink(line)
+		if err != nil {
+			t.parseErr = err
+		} else {
+			baseName, genErr := utils.GenerateBaseName()
+			if genErr != nil {
+				t.parseErr = genErr
+			} else {
+				newKey := path.Join(path.Dir(oldKey), baseName+path.Ext(oldKey))
+				if seen[newKey] {
+					t.parseErr = fmt.Errorf("生成的新文件名重复: %s", newKey)
+				} else {
+					seen[newKey] = true
+					t.linkPrefix, t.oldKey, t.newKey = linkPrefix, oldKey, newKey
+				}
+			}
+		}
+		tasks = append(tasks, t)
+	}
+
+	// 结果与清单行一一对应；-limit 只限制实际执行的数量，输出仍覆盖全部行
+	results := make([]renameResult, len(tasks))
+	var pending []int
+	bad := 0
+	for i, t := range tasks {
+		results[i] = renameResult{Raw: t.raw}
+		if t.parseErr != nil {
+			bad++
+			fmt.Printf("[跳过] %s（%v）\n", t.raw, t.parseErr)
+			continue
+		}
+		if *limit > 0 && len(pending) >= *limit {
+			continue
+		}
+		results[i].OldURL = joinLink(t.linkPrefix, t.oldKey)
+		results[i].NewURL = joinLink(t.linkPrefix, t.newKey)
+		pending = append(pending, i)
+	}
+
+	log.Printf("重命名: s3://%s，清单 %d 行，可执行 %d 个（无法解析 %d 个，dry-run=%v）",
+		cfg.NewBucket, len(tasks), len(pending), bad, *dryRun)
+	if len(pending) == 0 {
+		log.Println("没有可重命名的对象，程序退出。")
+		return
+	}
+	if *limit > 0 && len(pending) == *limit && len(pending) < len(tasks)-bad {
+		log.Printf("按 -limit %d 只执行前 %d 个，其余行保留原链接。", *limit, len(pending))
+	}
+
+	if *dryRun {
+		for _, i := range pending {
+			fmt.Printf("[dry-run] %s -> %s\n", results[i].OldURL, results[i].NewURL)
+		}
+		log.Printf("dry-run 结束，未做任何改动。")
+		return
+	}
+
+	// 并发重命名
+	start := time.Now()
+	var wg sync.WaitGroup
+	semaphore := make(chan struct{}, *concurrency)
+	for _, i := range pending {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			semaphore <- struct{}{}
+			defer func() { <-semaphore }()
+
+			err := renameOne(client, cfg, tasks[idx].oldKey, tasks[idx].newKey)
+			results[idx].Done = err == nil
+			results[idx].Err = err
+		}(i)
+	}
+	wg.Wait()
+
+	// 输出与清单一一对应的新链接文件
+	if err := writeRenameMapping(*renameOut, results); err != nil {
+		log.Fatalf("写入映射文件 %s 失败: %v", *renameOut, err)
+	}
+
+	var success, failed int
+	for _, i := range pending {
+		if results[i].Err != nil {
+			failed++
+			fmt.Printf("[失败] %s（%v），该行保留原链接\n", results[i].OldURL, results[i].Err)
+			continue
+		}
+		success++
+		fmt.Printf("[成功] %s -> %s\n", results[i].OldURL, results[i].NewURL)
+	}
+
+	log.Printf("重命名结束：执行 %d 个，成功 %d，失败 %d，耗时 %s，新链接已写入 %s（与清单行序一致）。",
+		len(pending), success, failed, time.Since(start).Round(time.Millisecond), *renameOut)
+}
+
+// renameOne 在同一个桶内把 oldKey 改名为 newKey：复制 -> 校验大小 -> 删除旧对象
+func renameOne(client *s3.S3, cfg *Config, oldKey, newKey string) error {
+	head, err := client.HeadObject(&s3.HeadObjectInput{
+		Bucket: aws.String(cfg.NewBucket),
+		Key:    aws.String(oldKey),
+	})
+	if err != nil {
+		return fmt.Errorf("读取源对象失败: %w", err)
+	}
+	size := aws.Int64Value(head.ContentLength)
+	if size > maxCopySize {
+		return fmt.Errorf("对象大小 %.2fGB 超过 CopyObject 单次 5GB 上限，需改用分片复制（UploadPartCopy）",
+			float64(size)/(1024*1024*1024))
+	}
+
+	_, err = client.CopyObject(&s3.CopyObjectInput{
+		Bucket:            aws.String(cfg.NewBucket),
+		Key:               aws.String(newKey),
+		CopySource:        aws.String(url.PathEscape(cfg.NewBucket + "/" + oldKey)),
+		MetadataDirective: aws.String(s3.MetadataDirectiveCopy), // 保留 Content-Type 等元数据
+	})
+	if err != nil {
+		return fmt.Errorf("CopyObject 失败: %w", err)
+	}
+
+	// 校验新对象写入成功后再删旧对象，任何一步失败都不会丢数据
+	copied, err := client.HeadObject(&s3.HeadObjectInput{
+		Bucket: aws.String(cfg.NewBucket),
+		Key:    aws.String(newKey),
+	})
+	if err != nil {
+		return fmt.Errorf("复制后校验失败: %w", err)
+	}
+	if aws.Int64Value(copied.ContentLength) != size {
+		return fmt.Errorf("复制后大小不一致：期望 %d，实际 %d", size, aws.Int64Value(copied.ContentLength))
+	}
+
+	if _, err = client.DeleteObject(&s3.DeleteObjectInput{
+		Bucket: aws.String(cfg.NewBucket),
+		Key:    aws.String(oldKey),
+	}); err != nil {
+		return fmt.Errorf("已复制到新 key，但删除旧对象失败: %w", err)
+	}
+
+	return nil
+}
+
+// writeRenameMapping 输出与清单一一对应的链接文件：改名成功的行写新链接，
+// 失败/未执行的行保留原链接，保证行序、行数与 urls.txt 一致，可直接整列替换。
+func writeRenameMapping(file string, results []renameResult) error {
+	f, err := os.OpenFile(file, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	writer := bufio.NewWriter(f)
+	for _, r := range results {
+		line := r.Raw
+		if r.Done {
+			line = r.NewURL
+		}
+		if _, err = fmt.Fprintln(writer, line); err != nil {
+			return err
+		}
+	}
+	return writer.Flush()
+}
+
+// parseLink 从链接中解析对象 key 和链接前缀（scheme://host），支持裸 key
+func parseLink(line string) (key, linkPrefix string, err error) {
+	if !strings.HasPrefix(line, "http://") && !strings.HasPrefix(line, "https://") {
+		k := strings.TrimPrefix(strings.TrimSpace(line), "/")
+		if k == "" {
+			return "", "", fmt.Errorf("key 为空")
+		}
+		return k, "", nil
+	}
+
+	u, err := url.Parse(line)
+	if err != nil {
+		return "", "", err
+	}
+	key = strings.TrimPrefix(u.Path, "/") // url.Parse 已完成 %XX 解码
+	if key == "" {
+		return "", "", fmt.Errorf("链接中没有对象路径")
+	}
+	return key, u.Scheme + "://" + u.Host, nil
+}
+
+// joinLink 用链接前缀拼出完整链接；前缀为空时直接返回 key
+func joinLink(linkPrefix, key string) string {
+	if linkPrefix == "" {
+		return key
+	}
+	return linkPrefix + "/" + key
 }

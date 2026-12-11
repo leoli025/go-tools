@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
@@ -225,11 +224,14 @@ func walkDir(root string, allowedExts []string, maxDepth int, maxFiles int, uplo
 }
 
 // generateS3Key 生成带时间戳和随机字符串的 S3 对象键
-func generateS3Key(originalFilename string, prefix string) string {
+func generateS3Key(originalFilename string, prefix string) (string, error) {
 	ext := filepath.Ext(originalFilename)
-	timeStr := time.Now().Format("20060102150405")
-	newFilename := fmt.Sprintf("%s_%s%s", timeStr, utils.RandAlphaNumber(12), ext)
-	return path.Join(prefix, newFilename)
+	baseName, err := utils.GenerateBaseName()
+	if err != nil {
+		return "", err
+	}
+	newFilename := fmt.Sprintf("%s%s", baseName, ext)
+	return path.Join(prefix, newFilename), nil
 }
 
 // uploadFileToS3 上传单个文件到 S3，返回上传后的 URL 或错误
@@ -242,7 +244,10 @@ func uploadFileToS3(client *s3.S3, localPath string, bucket string, s3Prefix str
 
 	// 生成 S3 对象键
 	baseName := filepath.Base(localPath)
-	s3Key := generateS3Key(baseName, s3Prefix)
+	s3Key, err := generateS3Key(baseName, s3Prefix)
+	if err != nil {
+		return "", fmt.Errorf("生成 S3 键失败: %w", err)
+	}
 
 	// 尝试自动检测 Content-Type
 	contentType := mime.TypeByExtension(filepath.Ext(localPath))
